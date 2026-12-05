@@ -20,6 +20,9 @@ use jevalaya_router_core::{
 };
 use serde_json::{Map, Value};
 
+mod ollaya;
+pub use ollaya::OllayaClient;
+
 /// Retryable provider statuses, mirroring `post_json`.
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 529 | 503)
@@ -64,8 +67,18 @@ impl JevConfig {
 
 pub struct JevBackend {
     config: JevConfig,
+    transport: SystemOneTransport,
+}
+
+// Shared HTTP wire transport. Only the Jev adapter implements the paid
+// backend trait; the Ollaya client uses this same transport independently.
+struct SystemOneTransport {
+    endpoint: String,
     api_key: String,
     client: reqwest::Client,
+    request_timeout: Duration,
+    max_attempts: u32,
+    backoff: Vec<Duration>,
 }
 
 // Manual Debug: the key must never appear in logs or test output.
@@ -88,11 +101,15 @@ impl JevBackend {
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| BackendError::Transport(format!("client build: {e}")))?;
-        Ok(Self {
-            config,
+        let transport = SystemOneTransport {
+            endpoint: config.endpoint(),
             api_key,
             client,
-        })
+            request_timeout: config.request_timeout,
+            max_attempts: config.max_attempts,
+            backoff: config.backoff.clone(),
+        };
+        Ok(Self { config, transport })
     }
 
     /// Build with the key read from the configured environment variable.
@@ -106,25 +123,36 @@ impl JevBackend {
         &self.config
     }
 
+    /// Normalized TypeSafe predict response.
+    pub async fn predict_json(
+        &self,
+        state: &Value,
+        questions: &Map<String, Value>,
+    ) -> Result<BackendResult, BackendError> {
+        self.transport.predict(&self.config.model, state, questions, false).await
+    }
+}
+
+impl SystemOneTransport {
     async fn post_once(&self, body: &Value) -> Result<Value, BackendError> {
         let response = self
             .client
-            .post(self.config.endpoint())
+            .post(&self.endpoint)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(body)
             .send()
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    BackendError::Timeout(self.config.request_timeout.as_millis() as u64)
+                    BackendError::Timeout(self.request_timeout.as_millis() as u64)
                 } else {
                     BackendError::Transport("connection failed".to_string())
                 }
             })?;
         let status = response.status().as_u16();
         if response.status().is_success() {
-            return response.json::<Value>().await.map_err(|e| {
-                BackendError::InvalidResponse(format!("unreadable provider body: {e}"))
+            return response.json::<Value>().await.map_err(|_| {
+                BackendError::InvalidResponse("unreadable provider body".to_string())
             });
         }
         // Never include the body or auth context in the error.
@@ -141,10 +169,9 @@ impl JevBackend {
             match self.post_once(body).await {
                 Ok(value) => return Ok(value),
                 Err(BackendError::Upstream(Some(status), _))
-                    if is_retryable_status(status) && attempt < self.config.max_attempts =>
+                    if is_retryable_status(status) && attempt < self.max_attempts =>
                 {
                     let backoff = self
-                        .config
                         .backoff
                         .get((attempt - 1) as usize)
                         .copied()
@@ -156,28 +183,29 @@ impl JevBackend {
         }
     }
 
-    /// Normalized predict: same `{state, questions}` schema as layalocally,
-    /// answers validated, latency measured. `rendered` is unused — Jev
-    /// tokenizes server-side, so `token_count` stays null for explicit Jev.
-    pub async fn predict_json(
+    async fn predict(
         &self,
+        requested_model: &str,
         state: &Value,
         questions: &Map<String, Value>,
+        require_reported_model: bool,
     ) -> Result<BackendResult, BackendError> {
         let questions = jev_questions(questions);
         let body = serde_json::json!({
-            "model": self.config.model,
+            "model": requested_model,
             "state": state,
             "questions": questions,
         });
         let started = Instant::now();
         let response = self.post_with_retry(&body).await?;
         let latency_ms = started.elapsed().as_millis() as u64;
-        let model = response
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.config.model)
-            .to_string();
+        let model = match response.get("model").and_then(Value::as_str) {
+            Some(model) if !model.is_empty() => model.to_string(),
+            _ if require_reported_model => {
+                return Err(BackendError::InvalidResponse("missing serving model".to_string()))
+            }
+            _ => requested_model.to_string(),
+        };
         let answers = response.get("answers").cloned().unwrap_or(Value::Null);
         validate_answers(&questions, &answers)?;
         let usage = response
@@ -314,7 +342,7 @@ impl PredictBackend for JevBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             kind: BackendKind::Jev,
-            available: !self.api_key.is_empty(),
+            available: !self.transport.api_key.is_empty(),
             detail: format!("typesafe {}", self.config.endpoint()),
         }
     }
@@ -339,7 +367,7 @@ impl PredictBackend for JevBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -385,11 +413,22 @@ mod tests {
         std::thread::spawn(move || {
             for (status, body) in script {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = stream.read(&mut buf).unwrap();
-                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                let payload = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-                b.lock().unwrap().push(payload);
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0, "truncated headers");
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                let mut body_bytes = vec![0; length];
+                reader.read_exact(&mut body_bytes).unwrap();
+                b.lock().unwrap().push(String::from_utf8(body_bytes).unwrap());
                 h.fetch_add(1, Ordering::SeqCst);
                 let reason = match status {
                     200 => "OK",
@@ -554,4 +593,78 @@ mod tests {
         let backend = JevBackend::with_key(JevConfig::default(), key.to_string()).unwrap();
         assert!(!format!("{backend:?}").contains(key));
     }
+
+    #[test]
+    fn ollaya_checkpoint_mapping_and_loopback_gate() {
+        use jevalaya_router_core::Checkpoint;
+        assert_eq!(OllayaClient::model_for_checkpoint(Checkpoint::English), "laya:en");
+        assert_eq!(OllayaClient::model_for_checkpoint(Checkpoint::Multilingual), "laya:multilingual");
+        assert_eq!(OllayaClient::model_for_checkpoint(Checkpoint::TypedDecisions), "laya:typed-decisions");
+        assert!(OllayaClient::new("192.0.2.1:11435".parse().unwrap(), Duration::from_secs(1), None).is_err());
+        assert!(OllayaClient::new("127.0.0.1:11435".parse().unwrap(), Duration::from_secs(1), Some(String::new())).is_err());
+    }
+
+    #[tokio::test]
+    async fn ollaya_preserves_serving_model_and_all_three_answer_shapes() {
+        use jevalaya_router_core::Checkpoint;
+        let body = serde_json::json!({
+            "model": "laya:multilingual",
+            "answers": {
+                "topic": {"type": "choice", "choice": "a", "probabilities": {"a": 0.7, "b": 0.3}, "confidence": 0.4},
+                "urgent": {"type": "noul", "noul": 0.9},
+                "severity": {"type": "score", "score": 0.8, "confidence": 0.6, "legend": {"0": "minor", "1": "major"}, "probabilities": {"0": 0.2, "1": 0.8}}
+            },
+            "usage": {"input_tokens": 42, "output_tokens": 0}
+        });
+        let mock = serve(vec![(200, body.to_string())]);
+        let client = OllayaClient::new(mock.addr, Duration::from_secs(2), None).unwrap();
+        let questions = serde_json::json!({
+            "topic": {"type": "choice", "instructions": "Choose", "criteria": ["a", "b"]},
+            "urgent": {"type": "noul", "instructions": "Urgent?"},
+            "severity": {"type": "score", "instructions": "Severity?", "criteria": ["minor", "major"]}
+        });
+        let out = client.predict(&PredictRequest {
+            state: serde_json::json!({"message": "Rechnung doppelt belastet"}),
+            questions: questions.as_object().unwrap().clone(),
+            checkpoint: Checkpoint::Multilingual,
+            request_id: "local-test".into(),
+        }).await.unwrap();
+        assert_eq!(out.model, "laya:multilingual");
+        assert_eq!(out.answers, body["answers"]);
+        assert_eq!(out.usage, body["usage"]);
+        let sent: Value = serde_json::from_str(&mock.bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["model"], "laya:multilingual");
+        assert_eq!(sent["questions"]["topic"]["criteria"], serde_json::json!({"a": null, "b": null}));
+        assert_eq!(sent["questions"]["severity"]["criteria"], serde_json::json!(["minor", "major"]));
+        assert_eq!(sent["state"]["message"], "Rechnung doppelt belastet");
+    }
+
+    #[tokio::test]
+    async fn ollaya_refusal_does_not_retry_or_fallback() {
+        let mock = serve(vec![(422, r#"{"error":"STATE_TRUNCATED"}"#.into())]);
+        let client = OllayaClient::new(mock.addr, Duration::from_secs(2), None).unwrap();
+        let error = client.predict_model("laya:en", &serde_json::json!("state"), &test_questions()).await.unwrap_err();
+        assert!(matches!(error, BackendError::Upstream(Some(422), _)));
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ollaya_requires_serving_model_and_valid_probability() {
+        let mut body: Value = serde_json::from_str(&good_body()).unwrap();
+        body.as_object_mut().unwrap().remove("model");
+        let mock = serve(vec![(200, body.to_string())]);
+        let client = OllayaClient::new(mock.addr, Duration::from_secs(2), None).unwrap();
+        let error = client.predict_model("laya:en", &serde_json::json!("state"), &test_questions()).await.unwrap_err();
+        assert!(matches!(error, BackendError::InvalidResponse(_)));
+
+        let mock = serve(vec![(200, serde_json::json!({
+            "model": "laya:en",
+            "answers": {"urgent": {"type": "noul", "noul": 1.2}}
+        }).to_string())]);
+        let client = OllayaClient::new(mock.addr, Duration::from_secs(2), None).unwrap();
+        let questions = serde_json::json!({"urgent": {"type": "noul"}});
+        let error = client.predict_model("laya:en", &serde_json::json!("state"), questions.as_object().unwrap()).await.unwrap_err();
+        assert!(matches!(error, BackendError::InvalidResponse(_)));
+    }
+
 }
